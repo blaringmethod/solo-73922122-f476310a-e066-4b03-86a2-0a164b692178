@@ -142,6 +142,10 @@ button:disabled {
   color: var(--danger);
 }
 
+.slot-status.wait {
+  color: var(--accent);
+}
+
 .reading-panel dl {
   display: grid;
   grid-template-columns: 110px 1fr;

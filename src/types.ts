@@ -123,8 +123,19 @@ export interface SlotState {
   id: SlotId;
   source: string;
   layout: Layout | null;
-  /** 最近一次载入/替换失败的原因 */
+  /** 最近一次已结算的载入/替换失败原因 */
   error: string | null;
+  /**
+   * 正在解析/校验中的提交。token 用于“只有最近一次提交的结果能生效”：
+   * 新提交覆盖旧 token，旧结果返回时直接忽略。
+   */
+  pending: PendingLoad | null;
+}
+
+export interface PendingLoad {
+  token: number;
+  /** 本次提交的原文，成功后写入 SlotState.source */
+  source: string;
 }
 
 export interface ProofState {
@@ -135,4 +146,6 @@ export interface ProofState {
   announcement: string | null;
   /** 换稿/替换失败时的提示原因；成功后置空 */
   notice: string | null;
+  /** 下一个提交令牌；两栏各自取号，互不影响 */
+  nextToken: number;
 }

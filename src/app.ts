@@ -1,6 +1,15 @@
 import './style.css';
-import { currentReading, initialState, loadDraft, moveLanding, setLanding, switchSlot } from './store';
-import type { HeaderCell, ProofState, SlotId } from './types';
+import { createDefaultParser, DedupeParser, type Parser } from './parse-client';
+import {
+  beginLoad,
+  currentReading,
+  initialState,
+  moveLanding,
+  setLanding,
+  settleLoad,
+  switchSlot,
+} from './store';
+import type { HeaderCell, Layout, ParseResult, ProofState, SlotId } from './types';
 
 const SLOT_IDS: SlotId[] = ['A', 'B'];
 
@@ -8,15 +17,31 @@ export interface MountedApp {
   dispose: () => void;
 }
 
+export interface MountOptions {
+  /** 注入解析器（测试用）；默认 Web Worker + 同文去重 */
+  parser?: Parser;
+}
+
 const mountedRoots = new WeakSet<HTMLElement>();
 
-export function mount(root: HTMLElement): MountedApp {
+export function mount(root: HTMLElement, options: MountOptions = {}): MountedApp {
   // 同一 root 只挂载一次，避免监听器叠加导致旧闭包操作已脱离文档的节点
   if (mountedRoots.has(root)) {
     return { dispose: () => undefined };
   }
   mountedRoots.add(root);
   let state: ProofState = initialState();
+  const parser: Parser = new DedupeParser(options.parser ?? createDefaultParser());
+  let disposed = false;
+  // 进行中的提交：槽位 -> 令牌，用于结果返回时判断是否为该栏最近一次提交
+  const inFlight = new Map<SlotId, number>();
+  // 当前渲染出的表格签名；签名不变就不重建 DOM，避免无关重渲染打断表格内焦点
+  let tableSig: {
+    active: SlotId | null;
+    layout: Layout | null;
+    rowId: string | null;
+    colId: string | null;
+  } | null = null;
 
   root.innerHTML = `
     <header class="app-header">
@@ -93,7 +118,7 @@ export function mount(root: HTMLElement): MountedApp {
             <button type="button" data-action="load" data-slot="${id}">载入 / 替换稿件 ${id}</button>
             <button type="button" class="secondary" data-action="switch" data-slot="${id}">切到稿件 ${id} 续读</button>
           </div>
-          <div class="slot-status"></div>
+          <div class="slot-status" role="status" aria-live="polite" aria-atomic="true"></div>
         `;
         slotGrid.appendChild(card);
       }
@@ -101,14 +126,18 @@ export function mount(root: HTMLElement): MountedApp {
       card.querySelector<HTMLElement>('.badge')!.hidden = state.active !== id;
       // textarea 内容完全由用户控制，重渲染时绝不回写，避免粘贴内容被清掉
       const switchBtn = card.querySelector<HTMLButtonElement>('button[data-action="switch"]')!;
+      // 等待解析的稿件只要已有旧稿仍可切入；等待不会锁住另一栏的读写
       switchBtn.disabled = !slot.layout;
       const status = card.querySelector<HTMLDivElement>('.slot-status')!;
-      status.className = `slot-status ${slot.error ? 'err' : slot.layout ? 'ok' : ''}`;
-      status.textContent = slot.error
-        ? `✖ ${slot.error}`
-        : slot.layout
-          ? `✔ 已载入：${slot.layout.name}（${slot.layout.rowCount} 行 × ${slot.layout.colCount} 列）`
-          : '尚未载入';
+      const pending = slot.pending !== null;
+      status.className = `slot-status ${pending ? 'wait' : slot.error ? 'err' : slot.layout ? 'ok' : ''}`;
+      status.textContent = pending
+        ? `… 正在解析并校验稿件 ${id}，其余稿件仍可继续读写`
+        : slot.error
+          ? `✖ ${slot.error}`
+          : slot.layout
+            ? `✔ 已载入：${slot.layout.name}（${slot.layout.rowCount} 行 × ${slot.layout.colCount} 列）`
+            : '尚未载入';
     }
   }
 
@@ -134,7 +163,8 @@ export function mount(root: HTMLElement): MountedApp {
     rColh.textContent = headerText(reading.colHeaderPath);
     rValue.textContent = reading.value;
     rText.textContent = reading.announcement;
-    liveAnnounce.textContent = reading.announcement;
+    // 只在原文变化时写入 aria-live，避免每次重渲染（如另一栏开始等待）都重复播报
+    if (liveAnnounce.textContent !== reading.announcement) liveAnnounce.textContent = reading.announcement;
   }
 
   function renderNotice(): void {
@@ -157,6 +187,19 @@ export function mount(root: HTMLElement): MountedApp {
     navButtons.forEach((b) => {
       b.disabled = !activeLayout;
     });
+    const rowId = state.landing?.rowId ?? null;
+    const colId = state.landing?.colId ?? null;
+    const last = tableSig;
+    if (
+      last &&
+      last.active === state.active &&
+      last.layout === activeLayout &&
+      last.rowId === rowId &&
+      last.colId === colId
+    ) {
+      return; // 表格内容未变（如另一栏开始等待）：保留已聚焦的单元格
+    }
+    tableSig = { active: state.active, layout: activeLayout, rowId, colId };
     if (!activeLayout || !state.landing) {
       tableHost.innerHTML = '<p class="hint">请先载入一份有效稿件。</p>';
       return;
@@ -251,6 +294,40 @@ export function mount(root: HTMLElement): MountedApp {
     renderTable();
   }
 
+  /**
+   * 提交载入/替换：登记该栏等待状态后立即返回，解析在校验线程中进行。
+   * 同栏的新提交会让旧令牌失效；另一栏不受影响，可继续按键与换稿。
+   */
+  function submitLoad(slotId: SlotId): void {
+    const ta = slotGrid.querySelector<HTMLTextAreaElement>(`textarea[data-slot="${slotId}"]`);
+    const source = ta?.value ?? '';
+    const begun = beginLoad(state, slotId, source);
+    state = begun.state;
+    const token = begun.token;
+    inFlight.set(slotId, token);
+    render();
+    // 只按“该栏令牌”判定生效与否：另一栏的提交/结算不会让这里的等待作废
+    parser.parse(source).then(
+      (result: ParseResult) => {
+        if (disposed || inFlight.get(slotId) !== token) return;
+        inFlight.delete(slotId);
+        state = settleLoad(state, slotId, token, result);
+        render();
+        focusLandingCell();
+      },
+      (err: unknown) => {
+        if (disposed || inFlight.get(slotId) !== token) return;
+        inFlight.delete(slotId);
+        state = settleLoad(state, slotId, token, {
+          ok: false,
+          errors: [`解析失败：${err instanceof Error ? err.message : String(err)}`],
+        });
+        render();
+        focusLandingCell();
+      },
+    );
+  }
+
   function onActionClick(ev: MouseEvent): void {
     if (!root.isConnected) return; // 已卸载/被替换的旧实例不再响应
     const target = (ev.target as HTMLElement).closest<HTMLElement>('[data-action], [data-dir]');
@@ -263,10 +340,7 @@ export function mount(root: HTMLElement): MountedApp {
     }
     const slotId = target.dataset.slot as SlotId;
     if (target.dataset.action === 'load') {
-      const ta = slotGrid.querySelector<HTMLTextAreaElement>(`textarea[data-slot="${slotId}"]`);
-      state = loadDraft(state, slotId, ta?.value ?? '');
-      render();
-      focusLandingCell();
+      submitLoad(slotId);
     } else if (target.dataset.action === 'switch') {
       state = switchSlot(state, slotId);
       render();
@@ -303,7 +377,9 @@ export function mount(root: HTMLElement): MountedApp {
 
   function focusLandingCell(): void {
     // 同步聚焦：表格刚在同一轮渲染完；rAF 延迟会与后续用户/测试输入产生时序错位
-    tableHost.querySelector<HTMLElement>('td.cell.landing')?.focus();
+    const td = tableHost.querySelector<HTMLElement>('td.cell.landing');
+    // 焦点已在正确单元格（如另一栏结算触发重渲染）时不再打扰
+    if (td && document.activeElement !== td) td.focus();
   }
 
   root.addEventListener('click', onActionClick);
@@ -314,9 +390,11 @@ export function mount(root: HTMLElement): MountedApp {
 
   return {
     dispose: () => {
+      disposed = true;
       root.removeEventListener('click', onActionClick);
       root.removeEventListener('keydown', onKeydown);
       root.removeEventListener('click', onCellClick);
+      parser.dispose?.();
       mountedRoots.delete(root);
     },
   };

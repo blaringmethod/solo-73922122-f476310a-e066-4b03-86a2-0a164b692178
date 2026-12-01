@@ -68,6 +68,20 @@ function findHoles<T>(grid: (T | undefined)[][], rows: number, cols: number, lab
 }
 
 /**
+ * 解析一段 JSON 原文并校验排版结构。
+ * 语法错误也折算成 ParseFailure，便于 Worker 与主线程走同一条结算路径。
+ */
+export function parseSource(source: string): ParseResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source);
+  } catch (e) {
+    return { ok: false, errors: [`JSON 解析失败：${e instanceof Error ? e.message : String(e)}`] };
+  }
+  return parseDraft(parsed);
+}
+
+/**
  * 解析并校验一份排版稿。
  * 失败时返回全部可定位的原因（空洞、重叠、编号缺失等），不抛异常。
  */
